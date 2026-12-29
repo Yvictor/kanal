@@ -33,7 +33,7 @@ const OP_TIMEOUT: Duration = Duration::from_secs(60);
 // ---------------------------------------------------------------------------
 
 /// One-shot event that threads can wait for, with a bounded wait.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 struct Flag(Arc<(Mutex<bool>, Condvar)>);
 
 impl Flag {
@@ -1680,6 +1680,278 @@ mod async_waker {
 }
 
 // ---------------------------------------------------------------------------
+// Items left in the queue when the last receiver is dropped
+// ---------------------------------------------------------------------------
+
+/// Number of senders or receivers in the wait list.
+fn waiting<P>(rx: &Receiver<P>) -> usize {
+    acquire_internal(&rx.internal).wait_list.len()
+}
+
+mod last_receiver {
+    use super::*;
+
+    /// How an item gets into the queue.
+    #[derive(Clone, Copy, Debug)]
+    enum Source {
+        Sent,
+        #[cfg(feature = "async")]
+        CancelledReceive,
+    }
+
+    /// Every capacity with every source that can leave an item in the queue.
+    fn cases() -> Vec<(Option<usize>, Source)> {
+        #[allow(unused_mut)]
+        let mut cases = vec![(Some(1), Source::Sent), (None, Source::Sent)];
+        #[cfg(feature = "async")]
+        cases.extend([Some(0), Some(1), None].map(|cap| (cap, Source::CancelledReceive)));
+        cases
+    }
+
+    fn enqueue<T>(tx: &Sender<T>, rx: &Receiver<T>, source: Source, item: T) {
+        match source {
+            Source::Sent => assert_eq!(tx.try_send(item), Ok(true)),
+            #[cfg(feature = "async")]
+            Source::CancelledReceive => {
+                use super::async_support::*;
+                let mut fut = Box::pin(rx.as_async().recv());
+                let (waker, _) = counting_waker();
+                assert!(poll_once(fut.as_mut(), &waker).is_pending());
+                assert_eq!(tx.try_send(item), Ok(true));
+                drop(fut);
+            }
+        }
+        assert_eq!(rx.len(), 1);
+    }
+
+    type DropRx<T> = fn(Receiver<T>);
+    fn drops<T>() -> Vec<(&'static str, DropRx<T>)> {
+        vec![
+            ("sync", |rx| drop(rx)),
+            #[cfg(feature = "async")]
+            ("async", |rx| drop(rx.to_async())),
+        ]
+    }
+
+    fn drops_queued_item_once<P: Payload>() {
+        for (cap, source) in cases() {
+            for (kind, drop_rx) in drops::<P>() {
+                let ctx = format!("{} {cap:?} {source:?} {kind}", P::KIND);
+                let probe = P::probe();
+                let (tx, rx) = channel::<P>(cap);
+                enqueue(&tx, &rx, source, P::make(&probe, 71));
+                assert_eq!(probe.drops(), 0, "{ctx}");
+                drop_rx(rx);
+                assert_eq!(probe.drops(), 1, "{ctx}: item kept without a receiver");
+                assert_eq!(tx.len(), 0, "{ctx}");
+                assert_eq!(
+                    tx.try_send(P::make(&probe, 72)),
+                    Err(SendError::ReceiveClosed),
+                    "{ctx}"
+                );
+                drop(tx);
+                assert_eq!(probe.drops(), 2, "{ctx}");
+            }
+        }
+    }
+
+    #[test]
+    fn timeout_race_last_receiver_drops_queued_item_once() {
+        drops_queued_item_once::<Big>();
+        drops_queued_item_once::<Boxed>();
+        drops_queued_item_once::<Small>();
+        drops_queued_item_once::<Zst>();
+    }
+
+    /// A caller waiting for the reply to a queued request sees that nobody
+    /// will answer it.
+    #[test]
+    fn timeout_race_last_receiver_disconnects_queued_reply_sender() {
+        for (cap, source) in cases() {
+            for (kind, drop_rx) in drops() {
+                let (tx, rx) = channel::<(u32, Sender<u32>)>(cap);
+                let (reply_tx, reply_rx) = bounded(1);
+                enqueue(&tx, &rx, source, (1, reply_tx));
+                assert_eq!(reply_rx.try_recv(), Ok(None));
+                drop_rx(rx);
+                assert_eq!(
+                    reply_rx.try_recv(),
+                    Err(ReceiveError::SendClosed),
+                    "{cap:?} {source:?} {kind}"
+                );
+            }
+        }
+    }
+
+    /// The item keeps its own channel alive, so it leaks unless the last
+    /// receiver drops it.
+    #[test]
+    fn timeout_race_last_receiver_frees_item_owning_its_own_sender() {
+        #[allow(dead_code)]
+        struct Cycle(Arc<()>, Option<Sender<Cycle>>);
+        impl fmt::Debug for Cycle {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "Cycle({})", self.1.is_some())
+            }
+        }
+        for (cap, source) in cases() {
+            for (kind, drop_rx) in drops() {
+                let ctx = format!("{cap:?} {source:?} {kind}");
+                let alive = Arc::new(());
+                let (tx, rx) = channel::<Cycle>(cap);
+                let item = Cycle(alive.clone(), Some(tx.clone()));
+                enqueue(&tx, &rx, source, item);
+                assert_eq!(tx.sender_count(), 2, "{ctx}");
+                drop_rx(rx);
+                assert_eq!(tx.sender_count(), 1, "{ctx}");
+                drop(tx);
+                assert_eq!(Arc::strong_count(&alive), 1, "{ctx}: item leaked");
+            }
+        }
+    }
+
+    /// The items are dropped outside the lock, so their destructors can use
+    /// the channel.
+    #[test]
+    fn timeout_race_last_receiver_item_destructor_can_use_the_channel() {
+        #[derive(Debug)]
+        struct Calls(Sender<Calls>, Flag);
+        impl Drop for Calls {
+            fn drop(&mut self) {
+                assert_eq!(self.0.len(), 0);
+                assert!(self.0.is_disconnected());
+                self.1.raise();
+            }
+        }
+        for (cap, source) in cases() {
+            for (kind, drop_rx) in drops() {
+                let ctx = format!("{cap:?} {source:?} {kind}");
+                let (dropped, returned) = (Flag::default(), Flag::default());
+                let (tx, rx) = channel::<Calls>(cap);
+                enqueue(&tx, &rx, source, Calls(tx.clone(), dropped.clone()));
+                // On its own thread, which is left behind if it deadlocks.
+                let done = returned.clone();
+                thread::spawn(move || {
+                    drop_rx(rx);
+                    done.raise();
+                });
+                if !returned.wait() {
+                    // The lock is never released, dropping `tx` would hang.
+                    core::mem::forget(tx);
+                    panic!("{ctx}: drop of the last receiver deadlocked");
+                }
+                assert!(dropped.is_raised(), "{ctx}: item not dropped");
+            }
+        }
+    }
+
+    /// Only the drop of the last receiver of any kind empties the queue.
+    #[test]
+    fn timeout_race_other_receivers_keep_queued_items() {
+        for (cap, source) in cases() {
+            let ctx = format!("{cap:?} {source:?}");
+            let probe = Big::probe();
+            let (tx, rx) = channel::<Big>(cap);
+            enqueue(&tx, &rx, source, Big::make(&probe, 73));
+            drop(rx.clone());
+            assert_eq!(rx.len(), 1, "{ctx}: clone");
+            #[cfg(feature = "async")]
+            let rx = {
+                drop(rx.clone_async());
+                assert_eq!(rx.len(), 1, "{ctx}: clone_async");
+                let _ = rx.as_async();
+                let rx = rx.to_async();
+                assert_eq!(rx.len(), 1, "{ctx}: to_async");
+                drop(rx.clone());
+                drop(rx.clone_sync());
+                assert_eq!(rx.len(), 1, "{ctx}: clone_sync");
+                let rx = rx.to_sync();
+                assert_eq!(rx.len(), 1, "{ctx}: to_sync");
+                rx
+            };
+            // The original goes first, a clone is the last receiver.
+            let last = rx.clone();
+            drop(rx);
+            assert_eq!(probe.drops(), 0, "{ctx}");
+            assert_eq!(last.try_recv().unwrap().map(|v| v.id), Some(73), "{ctx}");
+            assert_eq!(probe.drops(), 1, "{ctx}");
+        }
+    }
+
+    /// Senders parked behind the queued item still get their error, and their
+    /// own items are dropped or handed back once.
+    fn parked_senders_get_closed<P: Payload>() {
+        for (cap, source) in cases().into_iter().filter(|(cap, _)| cap.is_some()) {
+            for (kind, drop_rx) in drops::<P>() {
+                let ctx = format!("{} {cap:?} {source:?} {kind}", P::KIND);
+                let probe = P::probe();
+                let (tx, rx) = channel::<P>(cap);
+                enqueue(&tx, &rx, source, P::make(&probe, 74));
+                let [a, b, c] = [75, 76, 77].map(|id| P::make(&probe, id));
+                let back = thread::scope(|s| {
+                    // Dropped if an assertion fails, which ends the senders.
+                    let rx = rx;
+                    let tx = &tx;
+                    let send = s.spawn(move || tx.send(a));
+                    let timeout = s.spawn(move || tx.send_timeout(b, OP_TIMEOUT));
+                    let option = s.spawn(move || {
+                        let mut c = Some(c);
+                        (tx.send_option_timeout(&mut c, OP_TIMEOUT), c)
+                    });
+                    let start = Instant::now();
+                    while waiting(&rx) != 3 {
+                        assert!(start.elapsed() < GATE_TIMEOUT, "{ctx}: not parked");
+                        thread::yield_now();
+                    }
+                    drop_rx(rx);
+                    assert_eq!(join(send), Err(SendError::Closed), "{ctx}");
+                    assert_eq!(join(timeout), Err(SendErrorTimeout::Closed), "{ctx}");
+                    let (r, back) = join(option);
+                    assert_eq!(r, Err(SendErrorTimeout::Closed), "{ctx}");
+                    back.unwrap_or_else(|| panic!("{ctx}: item not handed back"))
+                });
+                assert_eq!(back.id(), P::tag(77), "{ctx}");
+                assert_eq!(tx.len(), 0, "{ctx}");
+                assert_eq!(probe.drops(), 3, "{ctx}");
+                drop(back);
+                assert_eq!(probe.drops(), 4, "{ctx}");
+            }
+        }
+    }
+
+    #[test]
+    fn timeout_race_last_receiver_ends_parked_senders() {
+        parked_senders_get_closed::<Big>();
+        parked_senders_get_closed::<Boxed>();
+        parked_senders_get_closed::<Small>();
+        parked_senders_get_closed::<Zst>();
+    }
+
+    #[cfg(feature = "async")]
+    #[test]
+    fn timeout_race_last_receiver_ends_parked_send_future() {
+        use super::async_support::*;
+        for (kind, drop_rx) in drops::<Big>() {
+            let probe = Big::probe();
+            let (tx, rx) = bounded::<Big>(0);
+            enqueue(&tx, &rx, Source::CancelledReceive, Big::make(&probe, 78));
+            let mut send = Box::pin(tx.as_async().send(Big::make(&probe, 79)));
+            let (waker, wakes) = counting_waker();
+            assert!(poll_once(send.as_mut(), &waker).is_pending());
+            drop_rx(rx);
+            assert_eq!(wakes.0.load(SeqCst), 1, "{kind}");
+            assert_eq!(probe.drops(), 1, "{kind}: queued item");
+            assert_eq!(
+                poll_once(send.as_mut(), &waker),
+                core::task::Poll::Ready(Err(SendError::Closed)),
+                "{kind}"
+            );
+            assert_eq!(probe.drops(), 2, "{kind}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Receive futures cancelled after a sender completed the handoff
 // ---------------------------------------------------------------------------
 
@@ -1800,10 +2072,6 @@ mod async_cancel {
                 assert_eq!(probe.drops(), total + 1, "{ctx}");
             }
         }
-    }
-
-    fn waiting<P>(rx: &Receiver<P>) -> usize {
-        acquire_internal(&rx.internal).wait_list.len()
     }
 
     /// Several cancelled receives take the queue to `capacity + k` while

@@ -85,7 +85,7 @@ std::thread::spawn(move || {
 
 ### Cancelling an async receive
 
-Dropping the future of `AsyncReceiver::recv` (`tokio::select!`, `tokio::time::timeout`, an aborted task) or a `ReceiveStream` does not lose data: an item that a sender already handed to it goes to another waiting receiver, or back to the front of the queue. With one receive at a time on the channel the order is kept; with several concurrent receives a returned item may arrive after items that were sent later.
+Dropping the future of `AsyncReceiver::recv` (`tokio::select!`, `tokio::time::timeout`, an aborted task) or a `ReceiveStream` does not lose data: an item that a sender already handed to it goes to another waiting receiver, or back to the front of the queue. Items in the queue are only dropped when the channel is closed or its last receiver is dropped. With one receive at a time on the channel the order is kept; with several concurrent receives a returned item may arrive after items that were sent later.
 
 ## Why use Kanal?
 

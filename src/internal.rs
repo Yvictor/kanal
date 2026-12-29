@@ -29,6 +29,26 @@ pub(crate) fn try_acquire_internal<T>(
     internal.try_lock().ok()
 }
 
+/// Removes a receiver from the channel. The last one terminates the waiting
+/// senders and drops the items in the queue: nobody can receive them anymore,
+/// but others may wait for them to be dropped, and an item that owns a sender
+/// of its own channel would never be freed.
+pub(crate) fn drop_receiver<T>(internal: &'_ Internal<T>) {
+    // Declared before the guard, so the items are dropped after the lock is
+    // released: their destructors may use the channel.
+    let _items;
+    let mut internal = acquire_internal(internal);
+    if internal.recv_count > 0 {
+        internal.recv_count -= 1;
+        if internal.recv_count == 0 {
+            _items = core::mem::take(&mut internal.queue);
+            if internal.send_count != 0 {
+                internal.terminate_signals();
+            }
+        }
+    }
+}
+
 /// Internal of the channel that holds queues, waitlists, and general state of
 /// the channel, it's shared among senders and receivers with an atomic
 /// counter and a mutex

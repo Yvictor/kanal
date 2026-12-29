@@ -39,7 +39,7 @@ use core::{
 };
 use std::time::Instant;
 
-use internal::{acquire_internal, try_acquire_internal, ChannelInternal, Internal};
+use internal::{acquire_internal, drop_receiver, try_acquire_internal, ChannelInternal, Internal};
 use pointer::KanalPtr;
 use signal::*;
 
@@ -165,7 +165,8 @@ macro_rules! shared_impl {
         /// Returns length of the queue.
         /// It can exceed the capacity after async receives were cancelled, by
         /// up to one item for each of them, as the items already handed to
-        /// them are put back into the queue.
+        /// them are put back into the queue. It is 0 once the last receiver is
+        /// dropped, as this also drops the items in the queue.
         ///
         /// # Examples
         ///
@@ -1332,8 +1333,12 @@ impl<T> AsyncReceiver<T> {
     /// `tokio::select!`, `tokio::time::timeout` or by aborting its task,
     /// without losing data. If a sender already handed an item to the dropped
     /// future, the item goes to a receiver that is waiting at that moment, or
-    /// to the front of the queue. It is only dropped if the channel is closed
-    /// with `close`, like the other items in the queue.
+    /// to the front of the queue. Like the other items in the queue it is only
+    /// dropped if the channel is closed with `close` or the last receiver is
+    /// dropped.
+    ///
+    /// Dropping the future can wake another receiver from inside the drop, so
+    /// do not hold a lock that a custom waker also takes.
     ///
     /// - With one receive at a time on the channel the order of the items is
     ///   kept. With several concurrent receives a returned item may be received
@@ -1480,26 +1485,14 @@ impl<T> AsyncReceiver<T> {
 
 impl<T> Drop for Receiver<T> {
     fn drop(&mut self) {
-        let mut internal = acquire_internal(&self.internal);
-        if internal.recv_count > 0 {
-            internal.recv_count -= 1;
-            if internal.recv_count == 0 && internal.send_count != 0 {
-                internal.terminate_signals();
-            }
-        }
+        drop_receiver(&self.internal);
     }
 }
 
 #[cfg(feature = "async")]
 impl<T> Drop for AsyncReceiver<T> {
     fn drop(&mut self) {
-        let mut internal = acquire_internal(&self.internal);
-        if internal.recv_count > 0 {
-            internal.recv_count -= 1;
-            if internal.recv_count == 0 && internal.send_count != 0 {
-                internal.terminate_signals();
-            }
-        }
+        drop_receiver(&self.internal);
     }
 }
 
