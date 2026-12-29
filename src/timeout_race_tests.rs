@@ -16,7 +16,10 @@ use crate::test_hooks::{self, Hook};
 use std::cell::{Cell, RefCell};
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{
+    AtomicBool, AtomicUsize,
+    Ordering::{Relaxed, SeqCst},
+};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 
@@ -850,6 +853,70 @@ fn timeout_race_dropping_all_receivers_before_handoff_reports_closed() {
     assert_eq!(sent, Err(SendErrorTimeout::Closed));
     assert_eq!(data.map(|d| d.id), Some(15), "value must be handed back");
     assert_eq!(probe.drops(), 1);
+}
+
+/// The channel ends between the expired deadline and the waiter's termination
+/// check. The waiter then returns without taking the lock, so the check itself
+/// must synchronize with the terminating thread, which still reads the signal.
+/// Only Miri can see it if it does not: the waiter is told to go on with a
+/// relaxed flag, as any other gate would synchronize the threads. The check
+/// may still see the old state and take the lock, hence the rounds.
+#[test]
+fn timeout_race_terminated_after_deadline_synchronizes_with_the_peer() {
+    fn round(waiter: impl FnOnce() + Send, terminate: impl FnOnce()) {
+        let timed_out = Flag::default();
+        let terminated = Arc::new(AtomicBool::new(false));
+        let (reached, go) = (timed_out.clone(), terminated.clone());
+        thread::scope(|s| {
+            let h = s.spawn(move || {
+                let _hook = test_hooks::set(move |point| match point {
+                    Hook::Parked => Some(Instant::now()),
+                    Hook::TimedOut => {
+                        reached.raise();
+                        let start = Instant::now();
+                        while !go.load(Relaxed) && start.elapsed() < GATE_TIMEOUT {
+                            thread::yield_now();
+                        }
+                        None
+                    }
+                    _ => None,
+                });
+                waiter();
+            });
+            timed_out.expect("the waiter's deadline to expire");
+            terminate();
+            terminated.store(true, Relaxed);
+            join(h);
+        });
+    }
+    for _ in 0..8 {
+        let (tx, rx) = bounded::<Box<u64>>(0);
+        round(
+            || {
+                let r = tx.send_timeout(Box::new(1), OP_TIMEOUT);
+                assert_eq!(r, Err(SendErrorTimeout::Closed));
+            },
+            || drop(rx),
+        );
+        let (tx, rx) = bounded::<Box<u64>>(0);
+        round(
+            || {
+                let mut d = Some(Box::new(2));
+                let r = tx.send_option_timeout(&mut d, OP_TIMEOUT);
+                assert_eq!(r, Err(SendErrorTimeout::Closed));
+                assert_eq!(d, Some(Box::new(2)));
+            },
+            || drop(rx),
+        );
+        let (tx, rx) = bounded::<Box<u64>>(0);
+        round(
+            || {
+                let r = rx.recv_timeout(OP_TIMEOUT);
+                assert_eq!(r, Err(ReceiveErrorTimeout::Closed));
+            },
+            || drop(tx),
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
