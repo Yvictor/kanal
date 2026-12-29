@@ -1222,6 +1222,10 @@ mod async_support {
         (futures::task::waker(count.clone()), count)
     }
 
+    pub(super) fn poll_stream<P>(s: &mut ReceiveStream<'_, P>, waker: &Waker) -> Poll<Option<P>> {
+        futures::Stream::poll_next(Pin::new(s), &mut Context::from_waker(waker))
+    }
+
     pub(super) fn poll_once<F: Future>(fut: Pin<&mut F>, waker: &Waker) -> Poll<F::Output> {
         fut.poll(&mut Context::from_waker(waker))
     }
@@ -1634,5 +1638,22 @@ mod async_waker {
         assert_eq!(old_wakes.0.load(SeqCst), 0, "stale waker woken");
         drop(got);
         assert_eq!(probe.drops(), 1);
+    }
+
+    /// A stream that waits for its next item must not yield the previous one
+    /// again when it is polled without having been woken.
+    #[test]
+    fn timeout_race_spurious_stream_poll_yields_nothing() {
+        let (tx, rx) = bounded::<u64>(0);
+        let (waker, _) = counting_waker();
+        let mut stream = rx.as_async().stream();
+        assert!(poll_stream(&mut stream, &waker).is_pending());
+        assert_eq!(tx.try_send(1), Ok(true));
+        assert_eq!(poll_stream(&mut stream, &waker), Poll::Ready(Some(1)));
+        for _ in 0..3 {
+            assert_eq!(poll_stream(&mut stream, &waker), Poll::Pending);
+        }
+        assert_eq!(tx.try_send(2), Ok(true));
+        assert_eq!(poll_stream(&mut stream, &waker), Poll::Ready(Some(2)));
     }
 }

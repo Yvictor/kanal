@@ -402,6 +402,9 @@ impl<T> Future for ReceiveFuture<'_, T> {
                 },
                 _ => {
                     if this.is_stream {
+                        // The signal of the previous item is finished, it must not be taken for
+                        // the result of the next one.
+                        this.sig = Signal::new_async();
                         this.state = FutureState::Zero;
                         continue;
                     }
