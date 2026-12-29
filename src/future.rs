@@ -278,8 +278,8 @@ impl<T> Drop for ReceiveFuture<'_, T> {
             // Safety: it's safe to send to owned signal once
             unsafe { waiter.send(data) }
         } else {
-            // The data is older than everything in the queue. This may exceed the capacity,
-            // `refill_queue` brings the queue back to it.
+            // The data is older than everything in the queue. Every cancelled receive may add one
+            // item above the capacity, `refill_queue` brings the queue back to it.
             internal.queue.push_front(data);
         }
     }
@@ -422,7 +422,6 @@ impl<T> Future for ReceiveFuture<'_, T> {
 pub struct ReceiveStream<'a, T: 'a> {
     future: Pin<Box<ReceiveFuture<'a, T>>>,
     terminated: bool,
-    receiver: &'a AsyncReceiver<T>,
 }
 
 impl<T> Debug for ReceiveStream<'_, T> {
@@ -457,7 +456,9 @@ impl<T> Stream for ReceiveStream<'_, T> {
 
 impl<T> FusedStream for ReceiveStream<'_, T> {
     fn is_terminated(&self) -> bool {
-        self.receiver.is_terminated()
+        // This must match `poll_next`, not the state of the channel: the stream may hold an item
+        // that is not yielded yet, and a cancelled receive may return an item after it ended.
+        self.terminated
     }
 }
 
@@ -468,7 +469,6 @@ impl<'a, T> ReceiveStream<'a, T> {
         ReceiveStream {
             future: Box::pin(future),
             terminated: false,
-            receiver,
         }
     }
 }

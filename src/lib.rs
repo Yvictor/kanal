@@ -163,8 +163,9 @@ macro_rules! shared_impl {
             acquire_internal(&self.internal).capacity != usize::MAX
         }
         /// Returns length of the queue.
-        /// It can exceed the capacity after an async receive was cancelled, as
-        /// the item already handed to it is put back into the queue.
+        /// It can exceed the capacity after async receives were cancelled, by
+        /// up to one item for each of them, as the items already handed to
+        /// them are put back into the queue.
         ///
         /// # Examples
         ///
@@ -692,6 +693,10 @@ macro_rules! shared_recv_impl {
 
         /// Returns, whether the channel receive side is terminated, and will
         /// not return any result in future recv calls.
+        ///
+        /// The exception is an async receive that is cancelled after all
+        /// senders are gone: if it returns an item to the queue, this becomes
+        /// false again until the item is received.
         ///
         /// # Examples
         ///
@@ -1333,11 +1338,13 @@ impl<T> AsyncReceiver<T> {
     /// - With one receive at a time on the channel the order of the items is
     ///   kept. With several concurrent receives a returned item may be received
     ///   after items that were sent later.
-    /// - A returned item does not wait for free capacity: `len` can exceed
-    ///   `capacity` until it is received. Senders stay blocked until then.
+    /// - Returned items do not wait for free capacity: after `k` cancelled
+    ///   receives `len` can be up to `capacity + k`. Senders stay blocked until
+    ///   it is below `capacity` again.
     /// - If all senders are gone, other receivers may already have seen the end
-    ///   of the channel when an item is returned. It is still available to the
-    ///   next receive call.
+    ///   of the channel when an item is returned, and `is_terminated` becomes
+    ///   false again. The item stays in the queue for the next receive call, so
+    ///   after cancelling a receive call `recv` again until it reports the end.
     ///
     /// # Examples
     ///
@@ -1361,6 +1368,9 @@ impl<T> AsyncReceiver<T> {
     /// Creates a asynchronous stream for the channel to receive messages,
     /// [`ReceiveStream`] borrows the [`AsyncReceiver`], after dropping it,
     /// receiver will be available and usable again.
+    ///
+    /// The stream ends when it yields `None`. Only then
+    /// `FusedStream::is_terminated` returns true, and it stays true.
     ///
     /// # Examples
     ///

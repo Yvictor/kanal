@@ -1690,6 +1690,7 @@ mod async_cancel {
     use core::future::Future;
     use core::pin::Pin;
     use core::task::{Poll, Waker};
+    use futures::stream::FusedStream;
 
     type RecvFut<'a, P> = Pin<Box<ReceiveFuture<'a, P>>>;
 
@@ -1801,6 +1802,80 @@ mod async_cancel {
         }
     }
 
+    fn waiting<P>(rx: &Receiver<P>) -> usize {
+        acquire_internal(&rx.internal).wait_list.len()
+    }
+
+    /// Several cancelled receives take the queue to `capacity + k` while
+    /// senders of every kind are parked. All of them are released in order,
+    /// none before the queue is below its capacity.
+    fn returned_items_and_parked_senders<P: Payload>() {
+        const CANCELLED: usize = 3;
+        type Send<P> = fn(&Sender<P>, P) -> bool;
+        let sends: [Send<P>; 4] = [
+            |tx, v| tx.send(v).is_ok(),
+            |tx, v| tx.send_timeout(v, OP_TIMEOUT).is_ok(),
+            |tx, v| tx.send_option_timeout(&mut Some(v), OP_TIMEOUT).is_ok(),
+            |tx, v| futures::executor::block_on(tx.as_async().send(v)).is_ok(),
+        ];
+        for cap in 0..3 {
+            let ctx = format!("{} cap {cap}", P::KIND);
+            let probe = P::probe();
+            let (tx, rx) = bounded::<P>(cap);
+            let (waker, _) = counting_waker();
+            let mut futs: Vec<_> = (0..CANCELLED).map(|_| queued(&rx, &waker)).collect();
+            for id in 0..CANCELLED + cap {
+                assert_eq!(tx.try_send(P::make(&probe, id as u8)), Ok(true), "{ctx}");
+            }
+            let total = CANCELLED + cap + sends.len();
+            thread::scope(|s| {
+                // Lets the parked senders go if an assertion below fails.
+                struct CloseOnPanic<'a, P>(&'a Receiver<P>);
+                impl<P> Drop for CloseOnPanic<'_, P> {
+                    fn drop(&mut self) {
+                        if thread::panicking() {
+                            let _ = self.0.close();
+                        }
+                    }
+                }
+                let _close = CloseOnPanic(&rx);
+                let mut senders = Vec::new();
+                for (i, send) in sends.into_iter().enumerate() {
+                    let item = P::make(&probe, (CANCELLED + cap + i) as u8);
+                    let tx = &tx;
+                    senders.push(s.spawn(move || send(tx, item)));
+                    let start = Instant::now();
+                    while waiting(&rx) != i + 1 {
+                        assert!(
+                            start.elapsed() < GATE_TIMEOUT,
+                            "{ctx}: sender {i} not parked"
+                        );
+                        thread::yield_now();
+                    }
+                }
+                // The newest first, so that the items end up in order.
+                while let Some(fut) = futs.pop() {
+                    drop(fut);
+                }
+                assert_eq!(rx.len(), cap + CANCELLED, "{ctx}: sent value lost");
+                assert!(rx.is_full(), "{ctx}");
+                for n in 1..=total {
+                    let got = rx.try_recv().unwrap();
+                    let got = got.unwrap_or_else(|| panic!("{ctx}: item {n} lost"));
+                    assert_eq!(got.id(), P::tag(n as u8 - 1), "{ctx}");
+                    let len = cap.max((cap + CANCELLED).saturating_sub(n)).min(total - n);
+                    assert_eq!(rx.len(), len, "{ctx}: after {n} receives");
+                    assert_eq!(waiting(&rx), total - n - len, "{ctx}: after {n} receives");
+                }
+                for (i, h) in senders.into_iter().enumerate() {
+                    assert!(join(h), "{ctx}: send {i} failed");
+                }
+            });
+            assert!(matches!(rx.try_recv(), Ok(None)), "{ctx}");
+            assert_eq!(probe.drops(), total, "{ctx}");
+        }
+    }
+
     fn drain_into_takes_returned_item_and_waiting_senders<P: Payload>() {
         for cap in 0..2 {
             let ctx = format!("{} cap {cap}", P::KIND);
@@ -1852,6 +1927,37 @@ mod async_cancel {
                 Poll::Ready(Ok(v)) => assert_eq!(v.id(), P::tag(51), "{ctx}"),
                 other => panic!("{ctx}: {other:?}"),
             }
+            assert_eq!(probe.drops(), 1, "{ctx}");
+        }
+    }
+
+    /// The waiting receiver is a `recv_timeout` whose deadline expires around
+    /// the handover: it either gets the item or leaves it in the queue.
+    fn returned_item_and_expiring_recv_timeout<P: Payload>() {
+        for plan in PLANS_OK.into_iter().chain([Plan::CancelledFirst]) {
+            let ctx = format!("{} {plan:?}", P::KIND);
+            let probe = P::probe();
+            let (tx, rx) = bounded::<P>(0);
+            let rx2 = rx.clone();
+            let (waker, _) = counting_waker();
+            let fut = queued(&rx, &waker);
+            assert_eq!(tx.try_send(P::make(&probe, 64)), Ok(true), "{ctx}");
+            let out = run_race(
+                plan,
+                || rx2.recv_timeout(OP_TIMEOUT),
+                move || drop(fut),
+                || {},
+            );
+            let got = if plan == Plan::CancelledFirst {
+                assert_eq!(out.waiter.unwrap_err(), ReceiveErrorTimeout::Timeout);
+                assert_eq!(rx.len(), 1, "{ctx}: item lost");
+                rx.recv().unwrap()
+            } else {
+                out.waiter.unwrap_or_else(|e| panic!("{ctx}: {e:?}"))
+            };
+            assert_eq!(got.id(), P::tag(64), "{ctx}");
+            drop(got);
+            assert!(rx.is_empty(), "{ctx}");
             assert_eq!(probe.drops(), 1, "{ctx}");
         }
     }
@@ -2035,6 +2141,8 @@ mod async_cancel {
     for_every_payload! {
         timeout_race_cancel_returned_item_keeps_order => returned_item_keeps_order,
         timeout_race_cancel_returned_item_and_waiting_senders => returned_item_and_waiting_senders,
+        timeout_race_cancel_returned_items_and_parked_senders => returned_items_and_parked_senders,
+        timeout_race_cancel_returned_item_and_expiring_recv_timeout => returned_item_and_expiring_recv_timeout,
         timeout_race_cancel_drain_into_takes_returned_item_and_waiting_senders => drain_into_takes_returned_item_and_waiting_senders,
         timeout_race_cancel_returned_item_wakes_waiting_receiver => returned_item_wakes_waiting_receiver,
         timeout_race_cancel_returned_item_wakes_blocked_thread => returned_item_wakes_blocked_thread,
@@ -2044,6 +2152,53 @@ mod async_cancel {
         timeout_race_cancel_returned_item_outlives_senders => returned_item_outlives_senders,
         timeout_race_cancel_returned_item_is_dropped_with_the_channel => returned_item_is_dropped_with_the_channel,
         timeout_race_cancel_dropped_stream_returns_item => dropped_stream_returns_item,
+    }
+
+    /// A stream that holds an item it has not yielded yet is not terminated,
+    /// even if the channel is.
+    #[test]
+    fn timeout_race_stream_with_unread_item_is_not_terminated() {
+        let (tx, rx) = bounded::<u64>(0);
+        let (waker, _) = counting_waker();
+        let mut stream = rx.as_async().stream();
+        assert!(!stream.is_terminated());
+        assert!(poll_stream(&mut stream, &waker).is_pending());
+        assert_eq!(tx.try_send(1), Ok(true));
+        drop(tx);
+        assert!(rx.is_terminated());
+        assert!(!stream.is_terminated(), "unread item would be skipped");
+        assert_eq!(poll_stream(&mut stream, &waker), Poll::Ready(Some(1)));
+        assert!(!stream.is_terminated());
+        assert_eq!(poll_stream(&mut stream, &waker), Poll::Ready(None));
+        assert!(stream.is_terminated());
+    }
+
+    /// A receive is cancelled after the other receivers saw the end of the
+    /// channel: the item is left in the queue for the next receive call. A
+    /// stream that ended stays terminated.
+    #[test]
+    fn timeout_race_item_returned_after_the_end_is_left_in_the_queue() {
+        let (tx, rx) = bounded::<u64>(0);
+        let (waker, _) = counting_waker();
+        let fut = queued(&rx, &waker);
+        let mut other = queued(&rx, &waker);
+        let mut stream = rx.as_async().stream();
+        assert!(poll_stream(&mut stream, &waker).is_pending());
+        assert_eq!(tx.try_send(1), Ok(true));
+        drop(tx);
+        assert!(matches!(
+            poll_once(other.as_mut(), &waker),
+            Poll::Ready(Err(_))
+        ));
+        assert_eq!(poll_stream(&mut stream, &waker), Poll::Ready(None));
+        assert!(stream.is_terminated() && rx.is_terminated());
+        drop(fut);
+        assert!(!rx.is_terminated(), "item lost");
+        assert!(stream.is_terminated(), "ended stream reports more items");
+        assert_eq!(poll_stream(&mut stream, &waker), Poll::Ready(None));
+        assert_eq!(rx.recv(), Ok(1));
+        assert_eq!(rx.recv(), Err(ReceiveError::SendClosed));
+        assert!(rx.is_terminated());
     }
 
     /// The waker of the receiver that gets the returned item panics: the item
@@ -2237,12 +2392,11 @@ mod async_cancel {
                     next[id] += 1;
                 }
             }
-            // An item may be returned after the other receivers saw the end
-            // of the channel.
+            // Consumers stop at the end of the channel. One that cancelled a
+            // receive calls it again and so takes back what it returned:
+            // nothing may be left behind, there is no final drain.
+            assert_eq!(rx.len(), 0, "{ctx}: items left in the channel");
             let mut all: Vec<_> = got.into_iter().flatten().collect();
-            while let Ok(v) = rx.recv() {
-                all.push(*v);
-            }
             all.sort_unstable();
             let sent: Vec<_> = (0..senders)
                 .flat_map(|id| (0..PER_SENDER).map(move |n| (id, n)))
