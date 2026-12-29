@@ -253,20 +253,34 @@ pub struct ReceiveFuture<'a, T> {
 
 impl<T> Drop for ReceiveFuture<'_, T> {
     fn drop(&mut self) {
-        if self.state.is_waiting() {
-            // try to cancel recv signal
-            if !acquire_internal(self.internal).cancel_recv_signal(&self.sig) {
-                // a sender got signal ownership, receiver should wait until the response
-                if self.sig.async_blocking_wait() {
-                    // got ownership of data that is not going to be used ever again, so drop it
-                    if needs_drop::<T>() {
-                        // Safety: data is not moved it's safe to drop it
-                        unsafe {
-                            self.drop_local_data();
-                        }
-                    }
-                }
-            }
+        if !self.state.is_waiting() {
+            return;
+        }
+        // try to cancel recv signal
+        let canceled = acquire_internal(self.internal).cancel_recv_signal(&self.sig);
+        // if it is not canceled a sender got signal ownership, receiver should wait until
+        // the response
+        if canceled || !self.sig.async_blocking_wait() {
+            return;
+        }
+        // The sender already reported success but nobody will read the data from this future,
+        // so give it back to the channel.
+        // Safety: the signal is finished and its data is not read before
+        let data = unsafe { self.read_local_data() };
+        let mut internal = acquire_internal(self.internal);
+        if internal.recv_count == 0 {
+            // channel is closed, avoid wasting lock time on dropping the data
+            drop(internal);
+            drop(data);
+        } else if let Some(waiter) = internal.next_recv() {
+            drop(internal);
+            test_hook!(Handoff);
+            // Safety: it's safe to send to owned signal once
+            unsafe { waiter.send(data) }
+        } else {
+            // The data is older than everything in the queue. This may exceed the capacity,
+            // `refill_queue` brings the queue back to it.
+            internal.queue.push_front(data);
         }
     }
 }
@@ -286,15 +300,6 @@ impl<'a, T> ReceiveFuture<'a, T> {
             core::ptr::read(self.data.as_ptr())
         } else {
             self.sig.assume_init()
-        }
-    }
-
-    #[inline(always)]
-    unsafe fn drop_local_data(&mut self) {
-        if size_of::<T>() > size_of::<*mut T>() {
-            self.data.assume_init_drop();
-        } else {
-            self.sig.load_and_drop();
         }
     }
 
@@ -327,10 +332,7 @@ impl<T> Future for ReceiveFuture<'_, T> {
                         return Poll::Ready(Err(ReceiveError::Closed));
                     }
                     if let Some(v) = internal.queue.pop_front() {
-                        if let Some(t) = internal.next_send() {
-                            // if there is a sender take its data and push it into the queue
-                            unsafe { internal.queue.push_back(t.recv()) }
-                        }
+                        internal.refill_queue();
                         drop(internal);
                         this.state = FutureState::Done;
                         Poll::Ready(Ok(v))

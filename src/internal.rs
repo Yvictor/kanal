@@ -100,6 +100,20 @@ impl<T> ChannelInternal<T> {
         }
     }
 
+    /// Moves the item of the next waiting sender into the queue after an item
+    /// was popped. A cancelled receive may have put its item back into a full
+    /// queue (see `ReceiveFuture`'s `Drop`), so senders keep waiting until the
+    /// queue is below its capacity again.
+    #[inline(always)]
+    pub(crate) fn refill_queue(&mut self) {
+        if self.queue.len() < self.capacity {
+            if let Some(p) = self.next_send() {
+                // Safety: it's safe to receive from owned signal once
+                self.queue.push_back(unsafe { p.recv() });
+            }
+        }
+    }
+
     /// Adds new sender signal to the waitlist
     #[inline(always)]
     pub(crate) fn push_send(&mut self, s: SignalTerminator<T>) {

@@ -163,6 +163,8 @@ macro_rules! shared_impl {
             acquire_internal(&self.internal).capacity != usize::MAX
         }
         /// Returns length of the queue.
+        /// It can exceed the capacity after an async receive was cancelled, as
+        /// the item already handed to it is put back into the queue.
         ///
         /// # Examples
         ///
@@ -203,7 +205,7 @@ macro_rules! shared_impl {
         /// ```
         pub fn is_full(&self) -> bool {
             let internal = acquire_internal(&self.internal);
-            internal.capacity == internal.queue.len()
+            internal.queue.len() >= internal.capacity
         }
         /// Returns capacity of channel (not the queue)
         /// for unbounded channels, it will return usize::MAX.
@@ -542,12 +544,7 @@ macro_rules! shared_recv_impl {
                 return Err(ReceiveError::Closed);
             }
             if let Some(v) = internal.queue.pop_front() {
-                if let Some(p) = internal.next_send() {
-                    // if there is a sender take its data and push it into the
-                    // queue Safety: it's safe to receive from owned
-                    // signal once
-                    unsafe { internal.queue.push_back(p.recv()) }
-                }
+                internal.refill_queue();
                 return Ok(Some(v));
             } else if let Some(p) = internal.next_send() {
                 // Safety: it's safe to receive from owned signal once
@@ -592,12 +589,7 @@ macro_rules! shared_recv_impl {
                     return Err(ReceiveError::Closed);
                 }
                 if let Some(v) = internal.queue.pop_front() {
-                    if let Some(p) = internal.next_send() {
-                        // if there is a sender take its data and push it into
-                        // the queue Safety: it's safe to
-                        // receive from owned signal once
-                        unsafe { internal.queue.push_back(p.recv()) }
-                    }
+                    internal.refill_queue();
                     return Ok(Some(v));
                 } else if let Some(p) = internal.next_send() {
                     // Safety: it's safe to receive from owned signal once
@@ -1161,11 +1153,7 @@ impl<T> Receiver<T> {
             return Err(ReceiveError::Closed);
         }
         if let Some(v) = internal.queue.pop_front() {
-            if let Some(p) = internal.next_send() {
-                // if there is a sender take its data and push it into the queue
-                // Safety: it's safe to receive from owned signal once
-                unsafe { internal.queue.push_back(p.recv()) }
-            }
+            internal.refill_queue();
             Ok(v)
         } else if let Some(p) = internal.next_send() {
             drop(internal);
@@ -1205,11 +1193,7 @@ impl<T> Receiver<T> {
             return Err(ReceiveErrorTimeout::Closed);
         }
         if let Some(v) = internal.queue.pop_front() {
-            if let Some(p) = internal.next_send() {
-                // if there is a sender take its data and push it into the queue
-                // Safety: it's safe to receive from owned signal once
-                unsafe { internal.queue.push_back(p.recv()) }
-            }
+            internal.refill_queue();
             Ok(v)
         } else if let Some(p) = internal.next_send() {
             drop(internal);
@@ -1337,21 +1321,23 @@ impl<T> AsyncReceiver<T> {
     /// Returns a [`ReceiveFuture`] to receive data from the channel
     /// asynchronously.
     ///
-    /// # Cancellation and Polling Considerations
+    /// # Cancellation
     ///
-    /// Due to current limitations in Rust's handling of future cancellation, if a
-    /// `ReceiveFuture` is dropped exactly at the time when new data is written to the
-    /// channel, it may result in the loss of the received value. This behavior although memory-safe stems from
-    /// the fact that Rust does not provide a built-in, correct mechanism for cancelling futures.
+    /// A `ReceiveFuture` can be dropped at any time, for example by
+    /// `tokio::select!`, `tokio::time::timeout` or by aborting its task,
+    /// without losing data. If a sender already handed an item to the dropped
+    /// future, the item goes to a receiver that is waiting at that moment, or
+    /// to the front of the queue. It is only dropped if the channel is closed
+    /// with `close`, like the other items in the queue.
     ///
-    /// Additionally, it is important to note that constructs such as `tokio::select!` are not correct to use
-    /// with kanal async channels. Kanal's design does not rely on the conventional `poll` mechanism to
-    /// read messages. Because of its internal optimizations, the future may complete without receiving the
-    /// final poll, which prevents proper handling of the message.
-    ///
-    /// As a result, once the `ReceiveFuture` is polled for the first time (which registers the request to
-    /// receive data), the programmer must commit to completing the polling process. This ensures that
-    /// messages are correctly delivered and avoids potential race conditions associated with cancellation.
+    /// - With one receive at a time on the channel the order of the items is
+    ///   kept. With several concurrent receives a returned item may be received
+    ///   after items that were sent later.
+    /// - A returned item does not wait for free capacity: `len` can exceed
+    ///   `capacity` until it is received. Senders stay blocked until then.
+    /// - If all senders are gone, other receivers may already have seen the end
+    ///   of the channel when an item is returned. It is still available to the
+    ///   next receive call.
     ///
     /// # Examples
     ///
