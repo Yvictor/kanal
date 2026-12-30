@@ -39,7 +39,7 @@ use core::{
 };
 use std::time::Instant;
 
-use internal::{acquire_internal, try_acquire_internal, ChannelInternal, Internal};
+use internal::{acquire_internal, drop_receiver, try_acquire_internal, ChannelInternal, Internal};
 use pointer::KanalPtr;
 use signal::*;
 
@@ -163,6 +163,10 @@ macro_rules! shared_impl {
             acquire_internal(&self.internal).capacity != usize::MAX
         }
         /// Returns length of the queue.
+        /// It can exceed the capacity after async receives were cancelled, by
+        /// up to one item for each of them, as the items already handed to
+        /// them are put back into the queue. It is 0 once the last receiver is
+        /// dropped, as this also drops the items in the queue.
         ///
         /// # Examples
         ///
@@ -203,7 +207,7 @@ macro_rules! shared_impl {
         /// ```
         pub fn is_full(&self) -> bool {
             let internal = acquire_internal(&self.internal);
-            internal.capacity == internal.queue.len()
+            internal.queue.len() >= internal.capacity
         }
         /// Returns capacity of channel (not the queue)
         /// for unbounded channels, it will return usize::MAX.
@@ -542,12 +546,7 @@ macro_rules! shared_recv_impl {
                 return Err(ReceiveError::Closed);
             }
             if let Some(v) = internal.queue.pop_front() {
-                if let Some(p) = internal.next_send() {
-                    // if there is a sender take its data and push it into the
-                    // queue Safety: it's safe to receive from owned
-                    // signal once
-                    unsafe { internal.queue.push_back(p.recv()) }
-                }
+                internal.refill_queue();
                 return Ok(Some(v));
             } else if let Some(p) = internal.next_send() {
                 // Safety: it's safe to receive from owned signal once
@@ -592,12 +591,7 @@ macro_rules! shared_recv_impl {
                     return Err(ReceiveError::Closed);
                 }
                 if let Some(v) = internal.queue.pop_front() {
-                    if let Some(p) = internal.next_send() {
-                        // if there is a sender take its data and push it into
-                        // the queue Safety: it's safe to
-                        // receive from owned signal once
-                        unsafe { internal.queue.push_back(p.recv()) }
-                    }
+                    internal.refill_queue();
                     return Ok(Some(v));
                 } else if let Some(p) = internal.next_send() {
                     // Safety: it's safe to receive from owned signal once
@@ -700,6 +694,10 @@ macro_rules! shared_recv_impl {
 
         /// Returns, whether the channel receive side is terminated, and will
         /// not return any result in future recv calls.
+        ///
+        /// The exception is an async receive that is cancelled after all
+        /// senders are gone: if it returns an item to the queue, this becomes
+        /// false again until the item is received.
         ///
         /// # Examples
         ///
@@ -1161,11 +1159,7 @@ impl<T> Receiver<T> {
             return Err(ReceiveError::Closed);
         }
         if let Some(v) = internal.queue.pop_front() {
-            if let Some(p) = internal.next_send() {
-                // if there is a sender take its data and push it into the queue
-                // Safety: it's safe to receive from owned signal once
-                unsafe { internal.queue.push_back(p.recv()) }
-            }
+            internal.refill_queue();
             Ok(v)
         } else if let Some(p) = internal.next_send() {
             drop(internal);
@@ -1205,11 +1199,7 @@ impl<T> Receiver<T> {
             return Err(ReceiveErrorTimeout::Closed);
         }
         if let Some(v) = internal.queue.pop_front() {
-            if let Some(p) = internal.next_send() {
-                // if there is a sender take its data and push it into the queue
-                // Safety: it's safe to receive from owned signal once
-                unsafe { internal.queue.push_back(p.recv()) }
-            }
+            internal.refill_queue();
             Ok(v)
         } else if let Some(p) = internal.next_send() {
             drop(internal);
@@ -1337,21 +1327,29 @@ impl<T> AsyncReceiver<T> {
     /// Returns a [`ReceiveFuture`] to receive data from the channel
     /// asynchronously.
     ///
-    /// # Cancellation and Polling Considerations
+    /// # Cancellation
     ///
-    /// Due to current limitations in Rust's handling of future cancellation, if a
-    /// `ReceiveFuture` is dropped exactly at the time when new data is written to the
-    /// channel, it may result in the loss of the received value. This behavior although memory-safe stems from
-    /// the fact that Rust does not provide a built-in, correct mechanism for cancelling futures.
+    /// A `ReceiveFuture` can be dropped at any time, for example by
+    /// `tokio::select!`, `tokio::time::timeout` or by aborting its task,
+    /// without losing data. If a sender already handed an item to the dropped
+    /// future, the item goes to a receiver that is waiting at that moment, or
+    /// to the front of the queue. Like the other items in the queue it is only
+    /// dropped if the channel is closed with `close` or the last receiver is
+    /// dropped.
     ///
-    /// Additionally, it is important to note that constructs such as `tokio::select!` are not correct to use
-    /// with kanal async channels. Kanal's design does not rely on the conventional `poll` mechanism to
-    /// read messages. Because of its internal optimizations, the future may complete without receiving the
-    /// final poll, which prevents proper handling of the message.
+    /// Dropping the future can wake another receiver from inside the drop, so
+    /// do not hold a lock that a custom waker also takes.
     ///
-    /// As a result, once the `ReceiveFuture` is polled for the first time (which registers the request to
-    /// receive data), the programmer must commit to completing the polling process. This ensures that
-    /// messages are correctly delivered and avoids potential race conditions associated with cancellation.
+    /// - With one receive at a time on the channel the order of the items is
+    ///   kept. With several concurrent receives a returned item may be received
+    ///   after items that were sent later.
+    /// - Returned items do not wait for free capacity: after `k` cancelled
+    ///   receives `len` can be up to `capacity + k`. Senders stay blocked until
+    ///   it is below `capacity` again.
+    /// - If all senders are gone, other receivers may already have seen the end
+    ///   of the channel when an item is returned, and `is_terminated` becomes
+    ///   false again. The item stays in the queue for the next receive call, so
+    ///   after cancelling a receive call `recv` again until it reports the end.
     ///
     /// # Examples
     ///
@@ -1375,6 +1373,9 @@ impl<T> AsyncReceiver<T> {
     /// Creates a asynchronous stream for the channel to receive messages,
     /// [`ReceiveStream`] borrows the [`AsyncReceiver`], after dropping it,
     /// receiver will be available and usable again.
+    ///
+    /// The stream ends when it yields `None`. Only then
+    /// `FusedStream::is_terminated` returns true, and it stays true.
     ///
     /// # Examples
     ///
@@ -1484,26 +1485,14 @@ impl<T> AsyncReceiver<T> {
 
 impl<T> Drop for Receiver<T> {
     fn drop(&mut self) {
-        let mut internal = acquire_internal(&self.internal);
-        if internal.recv_count > 0 {
-            internal.recv_count -= 1;
-            if internal.recv_count == 0 && internal.send_count != 0 {
-                internal.terminate_signals();
-            }
-        }
+        drop_receiver(&self.internal);
     }
 }
 
 #[cfg(feature = "async")]
 impl<T> Drop for AsyncReceiver<T> {
     fn drop(&mut self) {
-        let mut internal = acquire_internal(&self.internal);
-        if internal.recv_count > 0 {
-            internal.recv_count -= 1;
-            if internal.recv_count == 0 && internal.send_count != 0 {
-                internal.terminate_signals();
-            }
-        }
+        drop_receiver(&self.internal);
     }
 }
 

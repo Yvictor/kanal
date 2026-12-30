@@ -263,7 +263,7 @@ impl<T> Signal<T> {
 
     /// Returns true if signal is terminated
     pub(crate) fn is_terminated(&self) -> bool {
-        self.state.load(Ordering::Relaxed) == TERMINATED
+        self.state.load(Ordering::Acquire) == TERMINATED
     }
 
     /// Reads kanal ptr and returns its value
